@@ -280,8 +280,8 @@ mod tests {
         let origin = axes.map(|a| -(DISTANCE as f64) * a.2 as f64);
 
         let mut nearest = (f64::MAX, Color::Default);
-        for axis in 0..3 {
-            for side in 0..2 {
+        for (axis, colors) in colors.into_iter().enumerate() {
+            for (side, color) in colors.into_iter().enumerate() {
                 let t = (side as f64 - 0.5 - origin[axis]) / dir[axis];
                 let [p, q] =
                     [(axis + 1) % 3, (axis + 2) % 3].map(|i| (origin[i] + t * dir[i]).abs());
@@ -295,14 +295,7 @@ mod tests {
                     if line.abs() < 1e-3 {
                         return None;
                     }
-                    nearest = (
-                        t,
-                        if line < 0.0 {
-                            GRID_COLOR
-                        } else {
-                            colors[axis][side]
-                        },
-                    );
+                    nearest = (t, if line < 0.0 { GRID_COLOR } else { color });
                 }
             }
         }

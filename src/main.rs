@@ -1,25 +1,22 @@
 // Copyright (c) 2023 doprz
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use clap::Parser;
-use libc::{ioctl, signal, winsize, SIGINT, STDOUT_FILENO, TIOCGWINSZ};
-use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use rs_cube::ansi;
 use rs_cube::encode::Encoder;
 use rs_cube::frame::Frame;
 use rs_cube::render::{Angles, Renderer};
-
-static SIGINT_CALLED: AtomicBool = AtomicBool::new(false);
+use rs_cube::term::{self, Screen, Size};
+use std::io;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
-pub struct Args {
+struct Args {
     /// Enable debug info
-    #[arg(short, long, default_value_t = false)]
+    #[arg(short, long)]
     debug: bool,
 
-    #[arg(short, long, default_value_t = 60u32)]
+    /// Frames per second, or 0 for no limit
+    #[arg(short, long, default_value_t = 60)]
     fps_limit: u32,
 
     /// Exit after this many frames
@@ -27,139 +24,106 @@ pub struct Args {
     frames: Option<u64>,
 }
 
-/// Height of a cell divided by its width, if the terminal does not say.
-const DEFAULT_CELL_ASPECT: f32 = 2.0;
+/// Totals over all frames so far.
+#[derive(Default)]
+struct Stats {
+    frames: u64,
+    bytes: u64,
+    /// Time from the start of each frame to the start of the next.
+    elapsed: Duration,
+    /// The part of `elapsed` not spent sleeping.
+    busy: Duration,
+}
 
-/// Columns, rows and cell aspect ratio of the terminal.
-fn get_term_size() -> Result<(u16, u16, f32), &'static str> {
-    let mut size = winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
+impl Stats {
+    fn print(&self, size: Size) {
+        let frames = self.frames.max(1) as f64;
+        let average_us = |total: Duration| total.as_secs_f64() * 1e6 / frames;
+        println!("Width: {} | Height: {}", size.width, size.height);
+        println!("Frames: {}", self.frames);
+        println!("Frame Average: {:.1}us", average_us(self.elapsed));
+        println!("Busy Average: {:.1}us", average_us(self.busy));
+        println!("FPS Average: {:.1}", fps(self.elapsed) * frames);
+        println!("Bytes Average: {:.0}", self.bytes as f64 / frames);
+    }
+}
+
+fn fps(frame: Duration) -> f64 {
+    1.0 / frame.as_secs_f64().max(1e-9)
+}
+
+fn run(args: &Args, size: &mut Size, stats: &mut Stats) -> io::Result<()> {
+    let screen = Screen::enter()?;
+    let period = match args.fps_limit {
+        0 => Duration::ZERO,
+        limit => Duration::from_secs(1) / limit,
     };
 
-    unsafe {
-        ioctl(STDOUT_FILENO, TIOCGWINSZ, &mut size);
-        if size.ws_col != 0 && size.ws_row != 0 {
-            let cell_width = size.ws_xpixel as f32 / size.ws_col as f32;
-            let cell_height = size.ws_ypixel as f32 / size.ws_row as f32;
-            let cell_aspect = if cell_width > 0.0 && cell_height > 0.0 {
-                (cell_height / cell_width).clamp(0.5, 4.0)
-            } else {
-                DEFAULT_CELL_ASPECT
-            };
-            Ok((size.ws_col, size.ws_row, cell_aspect))
-        } else {
-            Err("ioctl failed()")
-        }
-    }
-}
-
-fn handle_exit() {
-    print!("{}", ansi::ERASE_SCREEN);
-    print!("{}", ansi::DISABLE_ALT_BUFFER);
-    print!("{}", ansi::RESET_COLOR);
-    print!("{}", ansi::CURSOR_VISIBLE);
-}
-
-fn handle_sigint() {
-    SIGINT_CALLED.store(true, Ordering::Relaxed);
-}
-
-fn main() {
-    unsafe {
-        signal(SIGINT, handle_sigint as *const () as usize);
-    }
-
-    let args = Args::parse();
-
-    print!("{}", ansi::ENABLE_ALT_BUFFER);
-    print!("{}", ansi::ERASE_SCREEN);
-    print!("{}", ansi::CURSOR_INVISIBLE);
-
-    let mut width: u16 = 100;
-    let mut height: u16 = 50;
-    let mut cell_aspect = DEFAULT_CELL_ASPECT;
-
-    let term_size = get_term_size();
-
-    match term_size {
-        Ok(s) => {
-            width = s.0;
-            height = s.1;
-            cell_aspect = s.2;
-        }
-        Err(err) => {
-            println!("{}", err)
-        }
-    }
-
-    let mut stdout = io::stdout().lock();
+    let mut renderer = Renderer::new(size.width, size.height, size.cell_aspect);
+    let mut frame = Frame::new(size.width, size.height);
+    let mut shown = frame.clone();
     let mut encoder = Encoder::new();
-    let renderer = Renderer::new(width, height, cell_aspect);
-    let mut frame = Frame::new(width, height);
-    let mut frame_prev = Frame::new(width, height);
     let mut angles = Angles::default();
 
-    let mut frame_times: Vec<u128> = Vec::new();
-    let mut frame_count: u64 = 0;
+    let mut start = Instant::now();
+    let mut deadline = start;
+    let mut last = Duration::ZERO;
 
-    while !SIGINT_CALLED.load(Ordering::Relaxed) && args.frames != Some(frame_count) {
-        let start = std::time::Instant::now();
+    while !term::should_exit() && args.frames.is_none_or(|limit| stats.frames < limit) {
+        if term::take_redraw() {
+            *size = Size::query();
+            renderer = Renderer::new(size.width, size.height, size.cell_aspect);
+            frame = Frame::new(size.width, size.height);
+            shown = frame.clone();
+            encoder = Encoder::new();
+            screen.reset()?;
+        }
+
         angles.advance();
-        std::mem::swap(&mut frame, &mut frame_prev);
         renderer.render(&angles, &mut frame);
-        if let (true, Some(&us)) = (args.debug, frame_times.last()) {
-            let fps = 1_000_000.0 / us as f64;
-            frame.write_text(0, &format!("{fps:>8.2}fps"));
-            frame.write_text(1, &format!("{:>8.2}ms ({us:>7}us)", us as f64 / 1000.0));
-        }
-        let output = encoder.encode(&frame_prev, &frame);
-
-        {
-            let us_duration = start.elapsed().as_micros();
-            let frame_duration_micro: u32 = 1_000_000
-                / (if args.fps_limit != 0 {
-                    args.fps_limit
-                } else {
-                    1
-                });
-            if args.fps_limit != 0 && us_duration < frame_duration_micro.into() {
-                let diff = frame_duration_micro as u128 - us_duration;
-                let sleep_dur = std::time::Duration::from_micros(diff.try_into().unwrap());
-                std::thread::sleep(sleep_dur);
-            }
+        if args.debug && stats.frames > 0 {
+            let us = last.as_micros();
+            frame.write_text(0, &format!("{:>8.2}fps", fps(last)));
+            frame.write_text(1, &format!("{:>8.2}ms ({us:>7}us)", us as f64 / 1e3));
         }
 
-        if args.debug {
-            frame_times.push(start.elapsed().as_micros());
+        let output = encoder.encode(&shown, &frame);
+        screen.write(output)?;
+        stats.bytes += output.len() as u64;
+        std::mem::swap(&mut shown, &mut frame);
+
+        // Sleep towards a fixed schedule so that errors don't add up, but
+        // start over instead of rushing to catch up after falling behind.
+        let done = Instant::now();
+        deadline = (deadline + period).max(done);
+        if deadline > done {
+            term::sleep(deadline - done);
         }
 
-        stdout.write_all(output).expect("Error writing frame");
-        stdout.flush().expect("Error flushing stdout");
-        frame_count += 1;
+        let next_start = Instant::now();
+        last = next_start - start;
+        stats.frames += 1;
+        stats.elapsed += last;
+        stats.busy += done - start;
+        start = next_start;
     }
+    Ok(())
+}
 
-    handle_exit();
+fn main() -> io::Result<()> {
+    let args = Args::parse();
+    term::handle_signals();
 
-    if args.debug {
-        println!("Width: {} | Height: {}", width, height);
+    let mut size = Size::query();
+    let mut stats = Stats::default();
+    let result = run(&args, &mut size, &mut stats);
 
-        let sum: u128 = frame_times.iter().sum();
-        let frames = frame_times.len();
-        let frame_avg = if frames == 0 {
-            sum
-        } else {
-            sum / frames as u128
-        };
-        let fps_avg = if frame_avg == 0 {
-            0
-        } else {
-            1_000_000 / frame_avg
-        };
-
-        println!("Frame Average: {}us", frame_avg);
-        println!("FPS Average: {}", fps_avg);
+    if args.debug && result.is_ok() {
+        stats.print(size);
+    }
+    match result {
+        // The reader of our output has left, which is no failure of ours.
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
     }
 }
