@@ -1,5 +1,6 @@
 //! Time and output size per frame. Run with `cargo bench`.
-use rs_cube::frame::{write_diff, Frame};
+use rs_cube::encode::Encoder;
+use rs_cube::frame::Frame;
 use rs_cube::render::{Angles, Renderer};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ fn main() {
         let mut frame = Frame::new(width, height);
         let mut prev = Frame::new(width, height);
         let mut angles = Angles::default();
-        let mut out = Vec::new();
+        let mut encoder = Encoder::new();
         let (mut render, mut encode) = (Duration::ZERO, Duration::ZERO);
         let mut bytes = 0;
 
@@ -26,11 +27,10 @@ fn main() {
             let start = Instant::now();
             renderer.render(black_box(&angles), &mut frame);
             let rendered = Instant::now();
-            out.clear();
-            write_diff(&mut out, &prev, &frame).unwrap();
+            let out = black_box(encoder.encode(&prev, &frame));
             encode += rendered.elapsed();
             render += rendered - start;
-            bytes += black_box(&out).len();
+            bytes += out.len();
         }
 
         println!(

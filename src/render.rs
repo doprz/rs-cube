@@ -3,8 +3,8 @@
 //! The camera sits at the origin looking along +z, with the cube's center at
 //! `DISTANCE`. Each cell is a ray from the camera. A cube is convex, so the
 //! faces turned towards the camera never overlap and no z-buffer is needed.
-use crate::color;
-use crate::frame::Frame;
+use crate::color::Color;
+use crate::frame::{Cell, Frame};
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, TAU};
 use std::ops::{Add, Mul, Neg};
 
@@ -20,7 +20,7 @@ const GRID_OFFSET: f32 = 1.0 / 6.0;
 const GRID_HALF_WIDTH: f32 = 0.04;
 /// Widest that grid lines may get to stay visible in small terminals.
 const GRID_HALF_WIDTH_MAX: f32 = 0.08;
-const GRID_COLOR: &str = color::BLACK;
+const GRID_COLOR: Color = Color::Black;
 
 /// Glyphs from darkest to brightest.
 const SHADES: &[u8; 12] = b".,-~:;=!*#$@";
@@ -171,20 +171,20 @@ impl Renderer {
     ///
     /// Panics if `frame` is not the size this renderer was made for.
     pub fn render(&self, angles: &Angles, frame: &mut Frame) {
-        assert!((frame.width, frame.height) == (self.width, self.height));
+        assert!((frame.width(), frame.height()) == (self.width, self.height));
         frame.clear();
 
         let [x, y, z] = angles.axes();
-        self.face(z, x, y, color::YELLOW, frame);
-        self.face(-z, x, y, color::WHITE, frame);
-        self.face(y, z, x, color::GREEN, frame);
-        self.face(-y, z, x, color::BLUE, frame);
-        self.face(x, y, z, color::BOLD_RED, frame);
-        self.face(-x, y, z, color::RED, frame);
+        self.face(z, x, y, Color::Yellow, frame);
+        self.face(-z, x, y, Color::White, frame);
+        self.face(y, z, x, Color::Green, frame);
+        self.face(-y, z, x, Color::Blue, frame);
+        self.face(x, y, z, Color::BrightRed, frame);
+        self.face(-x, y, z, Color::Red, frame);
     }
 
     /// Draw the face with the given normal, whose edges run along `u` and `v`.
-    fn face(&self, normal: Vec3, u: Vec3, v: Vec3, color: &'static str, frame: &mut Frame) {
+    fn face(&self, normal: Vec3, u: Vec3, v: Vec3, color: Color, frame: &mut Frame) {
         // Distance from the camera to the face's plane; negative if it faces us.
         let plane = HALF + DISTANCE * normal.2;
         if plane >= 0.0 {
@@ -192,7 +192,8 @@ impl Renderer {
         }
 
         let luminance = normal.dot(LIGHT).clamp(0.0, 1.0);
-        let glyph = SHADES[(luminance * 11.0) as usize] as char;
+        let glyph = SHADES[(luminance * 11.0) as usize];
+        let (sticker, line) = (Cell::new(glyph, color), Cell::new(glyph, GRID_COLOR));
 
         // A ray `d` meets the plane at depth `1 / (depth · d)`, where its
         // position along `u` is `(across · d) / (depth · d)`, likewise for `v`.
@@ -220,10 +221,7 @@ impl Renderer {
 
             let (depth, across, down) = (along_row(depth), along_row(across), along_row(down));
             let first = columns.start;
-            let start = row * self.width as usize;
-            let cells = start + first..start + columns.end;
-            frame.glyphs[cells.clone()].fill(glyph);
-            for (i, cell) in frame.colors[cells].iter_mut().enumerate() {
+            for (i, cell) in frame.row_mut(row)[columns].iter_mut().enumerate() {
                 let column = (first + i) as f32;
                 let at = |l: Linear| l.start + l.step * column;
                 // Compare positions scaled by `depth` to avoid dividing.
@@ -231,7 +229,7 @@ impl Renderer {
                 let width = self.grid_half_width * at(depth);
                 let on_grid = ((at(across).abs() - offset).abs() < width)
                     | ((at(down).abs() - offset).abs() < width);
-                *cell = if on_grid { GRID_COLOR } else { color };
+                *cell = if on_grid { line } else { sticker };
             }
         }
     }
@@ -266,11 +264,11 @@ mod tests {
 
     /// Face hit by the ray through a cell, found by intersecting all planes in
     /// `f64`, or `None` if it is too close to an edge or grid line to call.
-    fn trace(r: &Renderer, axes: &[Vec3; 3], column: u16, row: u16) -> Option<&'static str> {
+    fn trace(r: &Renderer, axes: &[Vec3; 3], column: u16, row: u16) -> Option<Color> {
         let colors = [
-            [color::RED, color::BOLD_RED],
-            [color::BLUE, color::GREEN],
-            [color::WHITE, color::YELLOW],
+            [Color::Red, Color::BrightRed],
+            [Color::Blue, Color::Green],
+            [Color::White, Color::Yellow],
         ];
         let d = [
             (column as f64 + 0.5 - r.width as f64 / 2.0) / r.scale_x as f64,
@@ -281,7 +279,7 @@ mod tests {
         let dir = axes.map(|a| a.0 as f64 * d[0] + a.1 as f64 * d[1] + a.2 as f64);
         let origin = axes.map(|a| -(DISTANCE as f64) * a.2 as f64);
 
-        let mut nearest = (f64::MAX, color::RESET);
+        let mut nearest = (f64::MAX, Color::Default);
         for axis in 0..3 {
             for side in 0..2 {
                 let t = (side as f64 - 0.5 - origin[axis]) / dir[axis];
@@ -322,13 +320,13 @@ mod tests {
                 (0..31).for_each(|_| angles.advance());
                 renderer.render(&angles, &mut frame);
                 let axes = angles.axes();
-                for (i, actual) in frame.colors.iter().enumerate() {
+                for (i, actual) in frame.rows().flatten().enumerate() {
                     let row = (i / width as usize) as u16;
                     let column = (i % width as usize) as u16;
                     match trace(&renderer, &axes, column, row) {
                         Some(expected) => {
                             checked += 1;
-                            assert_eq!(*actual, expected, "{column},{row} {angles:?}");
+                            assert_eq!(actual.sgr(), expected as u8, "{column},{row} {angles:?}");
                         }
                         None => skipped += 1,
                     }
@@ -347,10 +345,10 @@ mod tests {
             for _ in 0..2_000 {
                 angles.advance();
                 renderer.render(&angles, &mut frame);
-                let mut rows = frame.glyphs.chunks(width as usize);
-                assert!(rows.next().unwrap().iter().all(|&c| c == ' '));
-                assert!(rows.next_back().unwrap().iter().all(|&c| c == ' '));
-                assert!(rows.all(|r| r[0] == ' ' && r[r.len() - 1] == ' '));
+                let mut rows = frame.rows();
+                assert!(rows.next().unwrap().iter().all(|&c| c == Cell::BLANK));
+                assert!(rows.next_back().unwrap().iter().all(|&c| c == Cell::BLANK));
+                assert!(rows.all(|r| r[0] == Cell::BLANK && r[r.len() - 1] == Cell::BLANK));
             }
         }
     }

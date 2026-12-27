@@ -5,9 +5,10 @@ use libc::{ioctl, signal, winsize, SIGINT, STDOUT_FILENO, TIOCGWINSZ};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rs_cube::frame::{write_diff, Frame};
+use rs_cube::ansi;
+use rs_cube::encode::Encoder;
+use rs_cube::frame::Frame;
 use rs_cube::render::{Angles, Renderer};
-use rs_cube::{ansi_escape_code, color};
 
 static SIGINT_CALLED: AtomicBool = AtomicBool::new(false);
 
@@ -56,10 +57,10 @@ fn get_term_size() -> Result<(u16, u16, f32), &'static str> {
 }
 
 fn handle_exit() {
-    print!("{}", ansi_escape_code::EraseScreen);
-    print!("{}", ansi_escape_code::DisableAltBuffer);
-    print!("{}", color::RESET);
-    print!("{}", ansi_escape_code::CursorVisible);
+    print!("{}", ansi::ERASE_SCREEN);
+    print!("{}", ansi::DISABLE_ALT_BUFFER);
+    print!("{}", ansi::RESET_COLOR);
+    print!("{}", ansi::CURSOR_VISIBLE);
 }
 
 fn handle_sigint() {
@@ -73,9 +74,9 @@ fn main() {
 
     let args = Args::parse();
 
-    print!("{}", ansi_escape_code::EnableAltBuffer);
-    print!("{}", ansi_escape_code::EraseScreen);
-    print!("{}", ansi_escape_code::CursorInvisible);
+    print!("{}", ansi::ENABLE_ALT_BUFFER);
+    print!("{}", ansi::ERASE_SCREEN);
+    print!("{}", ansi::CURSOR_INVISIBLE);
 
     let mut width: u16 = 100;
     let mut height: u16 = 50;
@@ -94,9 +95,8 @@ fn main() {
         }
     }
 
-    let area = width as usize * height as usize;
-    let mut handle = io::BufWriter::with_capacity(area * 3, io::stdout().lock());
-
+    let mut stdout = io::stdout().lock();
+    let mut encoder = Encoder::new();
     let renderer = Renderer::new(width, height, cell_aspect);
     let mut frame = Frame::new(width, height);
     let mut frame_prev = Frame::new(width, height);
@@ -110,7 +110,12 @@ fn main() {
         angles.advance();
         std::mem::swap(&mut frame, &mut frame_prev);
         renderer.render(&angles, &mut frame);
-        write_diff(&mut handle, &frame_prev, &frame).unwrap();
+        if let (true, Some(&us)) = (args.debug, frame_times.last()) {
+            let fps = 1_000_000.0 / us as f64;
+            frame.write_text(0, &format!("{fps:>8.2}fps"));
+            frame.write_text(1, &format!("{:>8.2}ms ({us:>7}us)", us as f64 / 1000.0));
+        }
+        let output = encoder.encode(&frame_prev, &frame);
 
         {
             let us_duration = start.elapsed().as_micros();
@@ -128,40 +133,11 @@ fn main() {
         }
 
         if args.debug {
-            let us_duration = start.elapsed().as_micros();
-            let ms_duration = us_duration as f64 / 1000.0;
-            let fps: f64 = 1_000_000.0 / (us_duration as f64);
-
-            frame_times.push(us_duration);
-
-            write!(
-                handle,
-                "{}{}{}\r",
-                ansi_escape_code::SetCursorPos(1, 1 + 11),
-                color::RESET,
-                ansi_escape_code::EraseLineStartToCursor
-            )
-            .unwrap();
-            write!(handle, "{fps:>8.2}fps", fps = fps).unwrap();
-
-            write!(
-                handle,
-                "{}{}{}\r",
-                ansi_escape_code::SetCursorPos(2, 1 + 22),
-                color::RESET,
-                ansi_escape_code::EraseLineStartToCursor
-            )
-            .unwrap();
-            write!(
-                handle,
-                "{ms:>8.2}ms ({us:>7}us)",
-                ms = ms_duration,
-                us = us_duration
-            )
-            .unwrap();
+            frame_times.push(start.elapsed().as_micros());
         }
 
-        handle.flush().expect("Error flushing handle");
+        stdout.write_all(output).expect("Error writing frame");
+        stdout.flush().expect("Error flushing stdout");
         frame_count += 1;
     }
 

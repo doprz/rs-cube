@@ -1,6 +1,6 @@
 //! Compares rendered frames with `tests/snapshots`.
 //! Run with `UPDATE_SNAPSHOTS=1` to accept the current output.
-use rs_cube::frame::Frame;
+use rs_cube::frame::{Cell, Frame};
 use rs_cube::render::{Angles, Renderer};
 use std::{env, fs, path::Path};
 
@@ -38,5 +38,5 @@ fn large() {
 fn more_than_u16_max_cells() {
     let mut frame = Frame::new(400, 200);
     Renderer::new(400, 200, 2.0).render(&Angles::default(), &mut frame);
-    assert!(frame.glyphs[400 * 100 + 200] != ' ');
+    assert!(frame.rows().nth(100).unwrap()[200] != Cell::BLANK);
 }
