@@ -10,3 +10,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 clap = { version = "4.1.13", features = ["derive"] }
 libc = "0.2"
+
+[[bench]]
+name = "render"
+harness = false

@@ -44,6 +44,7 @@ Usage: rs-cube [OPTIONS]
 Options:
   -d, --debug                  Enable debug info
   -f, --fps-limit <FPS_LIMIT>  [default: 60]
+  -n, --frames <FRAMES>        Exit after this many frames
   -h, --help                   Print help
   -V, --version                Print version
 ```
