@@ -57,6 +57,8 @@ rs-cube --fps-limit 0
 
 ## Development
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for how it works.
+
 ```sh
 cargo test                          # Run the tests
 UPDATE_SNAPSHOTS=1 cargo test       # Accept changes in appearance
