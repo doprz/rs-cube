@@ -1,207 +1,62 @@
+//! Draws the cube by scan converting its visible faces.
+//!
+//! The camera sits at the origin looking along +z, with the cube's center at
+//! `DISTANCE`. Each cell is a ray from the camera. A cube is convex, so the
+//! faces turned towards the camera never overlap and no z-buffer is needed.
+use crate::color;
 use crate::frame::Frame;
-use crate::{color, init};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, TAU};
+use std::ops::{Add, Mul, Neg};
 
-const CUBE_SIZE: f32 = 1.0;
-const GRID_LINE_COLOR: &str = color::BLACK;
-const K2: f32 = 10.0;
+/// Half the edge length of the cube.
+const HALF: f32 = 0.5;
+/// Distance from the camera to the center of the cube.
+const DISTANCE: f32 = 10.0;
+/// Share of the terminal's limiting dimension that the cube may span.
+const FILL: f32 = 0.9;
 
-enum Axes {
-    AFront,
-    ABack,
-    BFront,
-    BBack,
-    CFront,
-    CBack,
-}
+/// Grid lines run at this distance either side of a face's center.
+const GRID_OFFSET: f32 = 1.0 / 6.0;
+const GRID_HALF_WIDTH: f32 = 0.04;
+/// Widest that grid lines may get to stay visible in small terminals.
+const GRID_HALF_WIDTH_MAX: f32 = 0.08;
+const GRID_COLOR: &str = color::BLACK;
 
-#[derive(Clone, Copy)]
-struct Vector3f {
-    x: f32,
-    y: f32,
-    z: f32,
-}
+/// Glyphs from darkest to brightest.
+const SHADES: &[u8; 12] = b".,-~:;=!*#$@";
+/// Unit vector towards the light: above and behind the camera.
+const LIGHT: Vec3 = Vec3(0.0, FRAC_1_SQRT_2, -FRAC_1_SQRT_2);
 
-impl Vector3f {
-    fn mag(&self) -> f32 {
-        let x: f32 = self.x;
-        let y: f32 = self.y;
-        let z: f32 = self.z;
+/// Tolerance, in cells, that stops rounding from opening gaps between faces.
+const EDGE_EPSILON: f32 = 1e-3;
 
-        (x * x + y * y + z * z).sqrt()
-    }
+#[derive(Clone, Copy, Debug)]
+struct Vec3(f32, f32, f32);
 
-    fn norm(&mut self) {
-        let x: f32 = self.x;
-        let y: f32 = self.y;
-        let z: f32 = self.z;
-
-        let mag: f32 = self.mag();
-        let oomag: f32 = 1.0 / mag;
-
-        if mag > 0.0 {
-            self.x = x * oomag;
-            self.y = y * oomag;
-            self.z = z * oomag;
-        }
-    }
-
-    fn dot(&self, vec: &Vector3f) -> f32 {
-        self.x * vec.x + self.y * vec.y + self.z * vec.z
-    }
-
-    fn rot(&mut self, trig_values: &[f32]) {
-        let trig_values = &trig_values[..6];
-        let (sin_a, sin_b, sin_c) = (&trig_values[0], &trig_values[2], &trig_values[4]);
-        let (cos_a, cos_b, cos_c) = (&trig_values[1], &trig_values[3], &trig_values[5]);
-
-        let x_arg1 = cos_a * sin_b * sin_c - sin_a * cos_c;
-        let x_arg2 = cos_a * sin_b * cos_c + sin_a * sin_c;
-        let y_arg1 = sin_a * sin_b * sin_c + cos_a * cos_c;
-        let y_arg2 = sin_a * sin_b * cos_c - cos_a * sin_c;
-
-        let prev = self.clone();
-
-        self.x = cos_a * cos_b * prev.x + (x_arg1) * prev.y + (x_arg2) * prev.z;
-        self.y = sin_a * cos_b * prev.x + (y_arg1) * prev.y + (y_arg2) * prev.z;
-        self.z = -prev.x * sin_b + prev.y * cos_b * sin_c + prev.z * cos_b * cos_c;
+impl Vec3 {
+    fn dot(self, v: Vec3) -> f32 {
+        self.0 * v.0 + self.1 * v.1 + self.2 * v.2
     }
 }
 
-struct AxesLuminance {
-    a: (f32, f32),
-    b: (f32, f32),
-    c: (f32, f32),
-}
-
-fn update_buffers(
-    i: f32,
-    j: f32,
-    k: f32,
-    width: u16,
-    height: u16,
-    buffer: &mut [char],
-    zbuffer: &mut [f32],
-    cbuffer: &mut [&str],
-    trig_values: &[f32],
-    char_color: bool,
-    axes: Axes,
-    luminance: f32,
-) {
-    assert!(zbuffer.len() == buffer.len() && cbuffer.len() == buffer.len() && luminance <= 1.0);
-    let trig_values = &trig_values[..6];
-
-    let (sin_a, sin_b, sin_c) = (trig_values[0], trig_values[2], trig_values[4]);
-    let (cos_a, cos_b, cos_c) = (trig_values[1], trig_values[3], trig_values[5]);
-
-    let cos_a_sin_b = cos_a * sin_b;
-    let sin_a_sin_b = sin_a * sin_b;
-
-    let x: f32 = cos_a * cos_b * j
-        + (cos_a_sin_b * sin_c - sin_a * cos_c) * i
-        + (cos_a_sin_b * cos_c + sin_a * sin_c) * k;
-    let y: f32 = sin_a * cos_b * j
-        + (sin_a_sin_b * sin_c + cos_a * cos_c) * i
-        + (sin_a_sin_b * cos_c - cos_a * sin_c) * k;
-    let z: f32 = -j * sin_b + i * cos_b * sin_c + k * cos_b * cos_c + K2;
-
-    let ooz: f32 = 1.0 / z; // "One over z"
-
-    let k1: f32 = ((width as f32) * K2 * 3.0) / (8.0 * ((3.0_f32).sqrt() * CUBE_SIZE));
-    let xp: u32 = (((width as f32) / (2.0)) + (k1 * ooz * x)) as u32;
-    let yp: u32 = (((height as f32) / (2.0)) - (k1 * ooz * y)) as u32;
-
-    let index: usize = (xp + yp * width as u32).try_into().unwrap();
-    let index_limit: usize = buffer.len();
-    let luminance_index: usize = (luminance * 11.0) as usize;
-
-    // Luminance ranges from -1 to +1 for the dot product of the plane normal and light source normalized 3D unit vectors
-    // If the luminance > 0, then the plane is facing towards the light source
-    // else if luminance < 0, then the plane is facing away from the light source
-    // else if luminance = 0, then the plane and the light source are perpendicular
-    if index < index_limit && ooz > zbuffer[index] {
-        zbuffer[index] = ooz;
-        cbuffer[index] = if char_color {
-            match axes {
-                Axes::AFront => color::YELLOW,
-                Axes::ABack => color::WHITE,
-                Axes::BFront => color::GREEN,
-                Axes::BBack => color::BLUE,
-                Axes::CFront => color::BOLD_RED,
-                Axes::CBack => color::RED,
-            }
-        } else {
-            GRID_LINE_COLOR
-        };
-        buffer[index] =
-            ".,-~:;=!*#$@".as_bytes()[if luminance > 0.0 { luminance_index } else { 0 }] as char;
+impl Neg for Vec3 {
+    type Output = Vec3;
+    fn neg(self) -> Vec3 {
+        Vec3(-self.0, -self.1, -self.2)
     }
 }
 
-fn get_axes_luminance(rotated_light_source: &Vector3f, trig_values: &[f32]) -> AxesLuminance {
-    // Axis A
-    let mut a_surface_normal_front = Vector3f {
-        x: 0.0,
-        y: 0.0,
-        z: CUBE_SIZE,
-    };
-    let mut a_surface_normal_back = Vector3f {
-        x: 0.0,
-        y: 0.0,
-        z: -CUBE_SIZE,
-    };
+impl Add for Vec3 {
+    type Output = Vec3;
+    fn add(self, v: Vec3) -> Vec3 {
+        Vec3(self.0 + v.0, self.1 + v.1, self.2 + v.2)
+    }
+}
 
-    a_surface_normal_front.rot(trig_values);
-    a_surface_normal_back.rot(trig_values);
-    a_surface_normal_front.norm();
-    a_surface_normal_back.norm();
-
-    // Axis B
-    let mut b_surface_normal_front = Vector3f {
-        x: 0.0,
-        y: CUBE_SIZE,
-        z: 0.0,
-    };
-    let mut b_surface_normal_back = Vector3f {
-        x: 0.0,
-        y: -CUBE_SIZE,
-        z: 0.0,
-    };
-
-    b_surface_normal_front.rot(trig_values);
-    b_surface_normal_back.rot(trig_values);
-    b_surface_normal_front.norm();
-    b_surface_normal_back.norm();
-
-    // Axis C
-    let mut c_surface_normal_front = Vector3f {
-        x: CUBE_SIZE,
-        y: 0.0,
-        z: 0.0,
-    };
-    let mut c_surface_normal_back = Vector3f {
-        x: -CUBE_SIZE,
-        y: 0.0,
-        z: 0.0,
-    };
-
-    c_surface_normal_front.rot(trig_values);
-    c_surface_normal_back.rot(trig_values);
-    c_surface_normal_front.norm();
-    c_surface_normal_back.norm();
-
-    AxesLuminance {
-        a: (
-            a_surface_normal_front.dot(rotated_light_source),
-            a_surface_normal_back.dot(rotated_light_source),
-        ),
-        b: (
-            b_surface_normal_front.dot(rotated_light_source),
-            b_surface_normal_back.dot(rotated_light_source),
-        ),
-        c: (
-            c_surface_normal_front.dot(rotated_light_source),
-            c_surface_normal_back.dot(rotated_light_source),
-        ),
+impl Mul<f32> for Vec3 {
+    type Output = Vec3;
+    fn mul(self, s: f32) -> Vec3 {
+        Vec3(self.0 * s, self.1 * s, self.2 * s)
     }
 }
 
@@ -218,7 +73,6 @@ pub struct Angles {
 
 impl Default for Angles {
     fn default() -> Self {
-        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
         Self {
             a: -FRAC_PI_2,
             b: -FRAC_PI_2,
@@ -230,99 +84,274 @@ impl Default for Angles {
 impl Angles {
     /// Rotate by one animation step.
     pub fn advance(&mut self) {
-        self.a += 0.03;
-        self.b += 0.02;
-        self.c += 0.01;
+        // Wrapping keeps the steps from being lost to rounding in long runs.
+        self.a = (self.a + 0.03) % TAU;
+        self.b = (self.b + 0.02) % TAU;
+        self.c = (self.c + 0.01) % TAU;
+    }
+
+    /// The cube's own x, y and z axes after rotation.
+    fn axes(&self) -> [Vec3; 3] {
+        let (sin_a, cos_a) = self.a.sin_cos();
+        let (sin_b, cos_b) = self.b.sin_cos();
+        let (sin_c, cos_c) = self.c.sin_cos();
+        [
+            Vec3(cos_a * cos_b, sin_a * cos_b, -sin_b),
+            Vec3(
+                cos_a * sin_b * sin_c - sin_a * cos_c,
+                sin_a * sin_b * sin_c + cos_a * cos_c,
+                cos_b * sin_c,
+            ),
+            Vec3(
+                cos_a * sin_b * cos_c + sin_a * sin_c,
+                sin_a * sin_b * cos_c - cos_a * sin_c,
+                cos_b * cos_c,
+            ),
+        ]
     }
 }
 
+/// A value that varies linearly across the screen, as `v · (x, y, 1)`.
+/// Within a row that is `start + step * column`.
+#[derive(Clone, Copy)]
+struct Linear {
+    start: f32,
+    step: f32,
+}
+
+/// Columns in which every one of `edges` is at least zero.
+fn inside(edges: [Linear; 4], width: u16) -> std::ops::Range<usize> {
+    let (mut low, mut high) = (0.0_f32, width as f32 - 1.0);
+    for Linear { start, step } in edges {
+        if step > 0.0 {
+            low = low.max(-start / step - EDGE_EPSILON);
+        } else if step < 0.0 {
+            high = high.min(-start / step + EDGE_EPSILON);
+        } else if start < 0.0 {
+            return 0..0;
+        }
+    }
+    if low > high {
+        return 0..0;
+    }
+    low.ceil() as usize..high.floor() as usize + 1
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Renderer {
     width: u16,
     height: u16,
-    points: Vec<init::Point3D>,
-    points_color: Vec<bool>,
-    points_axis_range: init::PointsAxisRange,
-    zbuffer: Vec<f32>,
-    light: Vector3f,
+    /// Columns and rows per unit of x/z and y/z.
+    scale_x: f32,
+    scale_y: f32,
+    grid_half_width: f32,
 }
 
 impl Renderer {
-    pub fn new(width: u16, height: u16) -> Self {
-        let mut points = Vec::new();
-        let mut points_color = Vec::new();
-        let mut points_axis_range = init::PointsAxisRange { a: 0, b: 0, c: 0 };
-        init::init(
-            &mut points,
-            &mut points_color,
-            &mut points_axis_range,
-            3.0 / width as f32,
-        );
+    /// `cell_aspect` is the height of a terminal cell divided by its width.
+    pub fn new(width: u16, height: u16, cell_aspect: f32) -> Self {
+        // Fit the sphere through the cube's corners, so no rotation clips.
+        let radius = HALF * 3.0_f32.sqrt();
+        let extent = radius / (DISTANCE * DISTANCE - radius * radius).sqrt();
+        let half_rows = (height as f32).min(width as f32 / cell_aspect) / 2.0;
+        let scale_y = FILL * half_rows / extent;
 
-        let mut light = Vector3f {
-            x: 0.0,
-            y: 1.0,
-            z: -1.0,
-        };
-        light.norm();
-
+        // A line thinner than a row would flicker as it moves between rows.
+        let half_row = 0.5 * DISTANCE / scale_y;
         Self {
             width,
             height,
-            points,
-            points_color,
-            points_axis_range,
-            zbuffer: vec![0.0; width as usize * height as usize],
-            light,
+            scale_x: scale_y * cell_aspect,
+            scale_y,
+            grid_half_width: half_row.clamp(GRID_HALF_WIDTH, GRID_HALF_WIDTH_MAX),
         }
     }
 
     /// Draw the cube into `frame`, replacing its contents.
-    pub fn render(&mut self, angles: &Angles, frame: &mut Frame) {
+    ///
+    /// Panics if `frame` is not the size this renderer was made for.
+    pub fn render(&self, angles: &Angles, frame: &mut Frame) {
+        assert!((frame.width, frame.height) == (self.width, self.height));
         frame.clear();
-        self.zbuffer.fill(0.0);
 
-        let (sin_a, cos_a) = angles.a.sin_cos();
-        let (sin_b, cos_b) = angles.b.sin_cos();
-        let (sin_c, cos_c) = angles.c.sin_cos();
-        let trig_values = [sin_a, cos_a, sin_b, cos_b, sin_c, cos_c];
-        let axes_luminance = get_axes_luminance(&self.light, &trig_values);
+        let [x, y, z] = angles.axes();
+        self.face(z, x, y, color::YELLOW, frame);
+        self.face(-z, x, y, color::WHITE, frame);
+        self.face(y, z, x, color::GREEN, frame);
+        self.face(-y, z, x, color::BLUE, frame);
+        self.face(x, y, z, color::BOLD_RED, frame);
+        self.face(-x, y, z, color::RED, frame);
+    }
 
-        for index in 0..self.points.len() {
-            let point = &self.points[index];
-            let color = self.points_color[index];
-            let (axes, luminance) = if index < self.points_axis_range.a {
-                if index & 1 == 0 {
-                    (Axes::AFront, axes_luminance.a.0)
-                } else {
-                    (Axes::ABack, axes_luminance.a.1)
-                }
-            } else if index < self.points_axis_range.b {
-                if index & 1 == 0 {
-                    (Axes::BFront, axes_luminance.b.0)
-                } else {
-                    (Axes::BBack, axes_luminance.b.1)
-                }
-            } else {
-                if index & 1 == 0 {
-                    (Axes::CFront, axes_luminance.c.0)
-                } else {
-                    (Axes::CBack, axes_luminance.c.1)
-                }
+    /// Draw the face with the given normal, whose edges run along `u` and `v`.
+    fn face(&self, normal: Vec3, u: Vec3, v: Vec3, color: &'static str, frame: &mut Frame) {
+        // Distance from the camera to the face's plane; negative if it faces us.
+        let plane = HALF + DISTANCE * normal.2;
+        if plane >= 0.0 {
+            return;
+        }
+
+        let luminance = normal.dot(LIGHT).clamp(0.0, 1.0);
+        let glyph = SHADES[(luminance * 11.0) as usize] as char;
+
+        // A ray `d` meets the plane at depth `1 / (depth · d)`, where its
+        // position along `u` is `(across · d) / (depth · d)`, likewise for `v`.
+        let depth = normal * (1.0 / plane);
+        let across = u + depth * (-DISTANCE * u.2);
+        let down = v + depth * (-DISTANCE * v.2);
+
+        for row in self.rows(normal, u, v) {
+            let ray_y = (self.height as f32 / 2.0 - (row as f32 + 0.5)) / self.scale_y;
+            let ray_x = (0.5 - self.width as f32 / 2.0) / self.scale_x;
+            let along_row = |v: Vec3| Linear {
+                start: v.dot(Vec3(ray_x, ray_y, 1.0)),
+                step: v.0 / self.scale_x,
             };
-            update_buffers(
-                point.x,
-                point.y,
-                point.z,
+
+            let columns = inside(
+                [
+                    along_row(depth * HALF + across),
+                    along_row(depth * HALF + -across),
+                    along_row(depth * HALF + down),
+                    along_row(depth * HALF + -down),
+                ],
                 self.width,
-                self.height,
-                &mut frame.glyphs,
-                &mut self.zbuffer,
-                &mut frame.colors,
-                &trig_values,
-                color,
-                axes,
-                luminance,
             );
+
+            let (depth, across, down) = (along_row(depth), along_row(across), along_row(down));
+            let first = columns.start;
+            let start = row * self.width as usize;
+            let cells = start + first..start + columns.end;
+            frame.glyphs[cells.clone()].fill(glyph);
+            for (i, cell) in frame.colors[cells].iter_mut().enumerate() {
+                let column = (first + i) as f32;
+                let at = |l: Linear| l.start + l.step * column;
+                // Compare positions scaled by `depth` to avoid dividing.
+                let offset = GRID_OFFSET * at(depth);
+                let width = self.grid_half_width * at(depth);
+                let on_grid = ((at(across).abs() - offset).abs() < width)
+                    | ((at(down).abs() - offset).abs() < width);
+                *cell = if on_grid { GRID_COLOR } else { color };
+            }
+        }
+    }
+
+    /// Rows that a face may touch, from the projection of its corners.
+    fn rows(&self, normal: Vec3, u: Vec3, v: Vec3) -> std::ops::Range<usize> {
+        let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+        for (su, sv) in [(HALF, HALF), (HALF, -HALF), (-HALF, HALF), (-HALF, -HALF)] {
+            let corner = normal * HALF + u * su + v * sv;
+            let y = self.height as f32 / 2.0 - self.scale_y * corner.1 / (corner.2 + DISTANCE);
+            top = top.min(y);
+            bottom = bottom.max(y);
+        }
+        // Float to integer casts saturate, so `top` cannot wrap below zero.
+        top as usize..(bottom.ceil() as usize).min(self.height as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZES: [(u16, u16, f32); 7] = [
+        (80, 24, 2.0),
+        (200, 60, 2.0),
+        (30, 90, 2.1),
+        (101, 51, 1.0),
+        (400, 200, 1.8),
+        (7, 3, 2.0),
+        (1, 1, 2.0),
+    ];
+
+    /// Face hit by the ray through a cell, found by intersecting all planes in
+    /// `f64`, or `None` if it is too close to an edge or grid line to call.
+    fn trace(r: &Renderer, axes: &[Vec3; 3], column: u16, row: u16) -> Option<&'static str> {
+        let colors = [
+            [color::RED, color::BOLD_RED],
+            [color::BLUE, color::GREEN],
+            [color::WHITE, color::YELLOW],
+        ];
+        let d = [
+            (column as f64 + 0.5 - r.width as f64 / 2.0) / r.scale_x as f64,
+            (r.height as f64 / 2.0 - row as f64 - 0.5) / r.scale_y as f64,
+            1.0,
+        ];
+        // Ray origin and direction in the cube's own coordinates.
+        let dir = axes.map(|a| a.0 as f64 * d[0] + a.1 as f64 * d[1] + a.2 as f64);
+        let origin = axes.map(|a| -(DISTANCE as f64) * a.2 as f64);
+
+        let mut nearest = (f64::MAX, color::RESET);
+        for axis in 0..3 {
+            for side in 0..2 {
+                let t = (side as f64 - 0.5 - origin[axis]) / dir[axis];
+                let [p, q] =
+                    [(axis + 1) % 3, (axis + 2) % 3].map(|i| (origin[i] + t * dir[i]).abs());
+                let edge = p.max(q) - 0.5;
+                let grid = [p, q].map(|p| (p - 1.0 / 6.0).abs() - r.grid_half_width as f64);
+                if edge.abs() < 1e-3 {
+                    return None;
+                }
+                if edge < 0.0 && t < nearest.0 {
+                    let line = grid[0].min(grid[1]);
+                    if line.abs() < 1e-3 {
+                        return None;
+                    }
+                    nearest = (
+                        t,
+                        if line < 0.0 {
+                            GRID_COLOR
+                        } else {
+                            colors[axis][side]
+                        },
+                    );
+                }
+            }
+        }
+        Some(nearest.1)
+    }
+
+    #[test]
+    fn matches_ray_tracer() {
+        for (width, height, aspect) in SIZES {
+            let renderer = Renderer::new(width, height, aspect);
+            let mut frame = Frame::new(width, height);
+            let mut angles = Angles::default();
+            let (mut checked, mut skipped) = (0, 0);
+            for _ in 0..20 {
+                (0..31).for_each(|_| angles.advance());
+                renderer.render(&angles, &mut frame);
+                let axes = angles.axes();
+                for (i, actual) in frame.colors.iter().enumerate() {
+                    let row = (i / width as usize) as u16;
+                    let column = (i % width as usize) as u16;
+                    match trace(&renderer, &axes, column, row) {
+                        Some(expected) => {
+                            checked += 1;
+                            assert_eq!(*actual, expected, "{column},{row} {angles:?}");
+                        }
+                        None => skipped += 1,
+                    }
+                }
+            }
+            assert!(skipped * 20 < checked, "{skipped} of {checked} skipped");
+        }
+    }
+
+    #[test]
+    fn never_reaches_the_border() {
+        for (width, height, aspect) in SIZES.into_iter().filter(|s| s.1 > 20) {
+            let renderer = Renderer::new(width, height, aspect);
+            let mut frame = Frame::new(width, height);
+            let mut angles = Angles::default();
+            for _ in 0..2_000 {
+                angles.advance();
+                renderer.render(&angles, &mut frame);
+                let mut rows = frame.glyphs.chunks(width as usize);
+                assert!(rows.next().unwrap().iter().all(|&c| c == ' '));
+                assert!(rows.next_back().unwrap().iter().all(|&c| c == ' '));
+                assert!(rows.all(|r| r[0] == ' ' && r[r.len() - 1] == ' '));
+            }
         }
     }
 }

@@ -12,7 +12,7 @@ fn main() {
         "size", "render", "encode", "bytes/frame"
     );
     for (width, height) in [(80, 24), (100, 50), (200, 60), (240, 100), (400, 200)] {
-        let mut renderer = Renderer::new(width, height);
+        let renderer = Renderer::new(width, height, 2.0);
         let mut frame = Frame::new(width, height);
         let mut prev = Frame::new(width, height);
         let mut angles = Angles::default();

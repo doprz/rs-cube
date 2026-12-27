@@ -26,7 +26,11 @@ pub struct Args {
     frames: Option<u64>,
 }
 
-fn get_term_size() -> Result<(u16, u16), &'static str> {
+/// Height of a cell divided by its width, if the terminal does not say.
+const DEFAULT_CELL_ASPECT: f32 = 2.0;
+
+/// Columns, rows and cell aspect ratio of the terminal.
+fn get_term_size() -> Result<(u16, u16, f32), &'static str> {
     let mut size = winsize {
         ws_row: 0,
         ws_col: 0,
@@ -37,7 +41,14 @@ fn get_term_size() -> Result<(u16, u16), &'static str> {
     unsafe {
         ioctl(STDOUT_FILENO, TIOCGWINSZ, &mut size);
         if size.ws_col != 0 && size.ws_row != 0 {
-            Ok((size.ws_col, size.ws_row))
+            let cell_width = size.ws_xpixel as f32 / size.ws_col as f32;
+            let cell_height = size.ws_ypixel as f32 / size.ws_row as f32;
+            let cell_aspect = if cell_width > 0.0 && cell_height > 0.0 {
+                (cell_height / cell_width).clamp(0.5, 4.0)
+            } else {
+                DEFAULT_CELL_ASPECT
+            };
+            Ok((size.ws_col, size.ws_row, cell_aspect))
         } else {
             Err("ioctl failed()")
         }
@@ -68,6 +79,7 @@ fn main() {
 
     let mut width: u16 = 100;
     let mut height: u16 = 50;
+    let mut cell_aspect = DEFAULT_CELL_ASPECT;
 
     let term_size = get_term_size();
 
@@ -75,6 +87,7 @@ fn main() {
         Ok(s) => {
             width = s.0;
             height = s.1;
+            cell_aspect = s.2;
         }
         Err(err) => {
             println!("{}", err)
@@ -84,7 +97,7 @@ fn main() {
     let area = width as usize * height as usize;
     let mut handle = io::BufWriter::with_capacity(area * 3, io::stdout().lock());
 
-    let mut renderer = Renderer::new(width, height);
+    let renderer = Renderer::new(width, height, cell_aspect);
     let mut frame = Frame::new(width, height);
     let mut frame_prev = Frame::new(width, height);
     let mut angles = Angles::default();

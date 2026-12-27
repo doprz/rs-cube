@@ -10,7 +10,7 @@ fn check(name: &str, width: u16, height: u16, steps: usize) {
         angles.advance();
     }
     let mut frame = Frame::new(width, height);
-    Renderer::new(width, height).render(&angles, &mut frame);
+    Renderer::new(width, height, 2.0).render(&angles, &mut frame);
     let actual = frame.to_text();
 
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -37,6 +37,6 @@ fn large() {
 #[test]
 fn more_than_u16_max_cells() {
     let mut frame = Frame::new(400, 200);
-    Renderer::new(400, 200).render(&Angles::default(), &mut frame);
+    Renderer::new(400, 200, 2.0).render(&Angles::default(), &mut frame);
     assert!(frame.glyphs[400 * 100 + 200] != ' ');
 }
