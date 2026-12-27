@@ -2,6 +2,7 @@
 name = "rs-cube"
 version = "1.0.2"
 edition = "2021"
+rust-version = "1.85"
 description = "Blazingly Fast 3D ASCII Rubik's Cube"
 license = "MIT OR Apache-2.0"
 
@@ -14,3 +15,9 @@ libc = "0.2"
 [[bench]]
 name = "render"
 harness = false
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

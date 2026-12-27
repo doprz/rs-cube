@@ -43,7 +43,7 @@ Usage: rs-cube [OPTIONS]
 
 Options:
   -d, --debug                  Enable debug info
-  -f, --fps-limit <FPS_LIMIT>  [default: 60]
+  -f, --fps-limit <FPS_LIMIT>  Frames per second, or 0 for no limit [default: 60]
   -n, --frames <FRAMES>        Exit after this many frames
   -h, --help                   Print help
   -V, --version                Print version
@@ -53,6 +53,14 @@ Options:
 
 ```sh
 rs-cube --fps-limit 0
+```
+
+## Development
+
+```sh
+cargo test                          # Run the tests
+UPDATE_SNAPSHOTS=1 cargo test       # Accept changes in appearance
+cargo bench                         # Time and output size per frame
 ```
 
 ## License
